@@ -24,7 +24,7 @@ export default async function handler(req, res) {
     }
 
     // -------------------------------------------------------------
-    // PROVIDER 1: GROQ (Primary Text Engine)
+    // PROVIDER 1: GROQ ENGINE (TRY ALL VALID CHAT MODELS IN A RETRY LOOP)
     // -------------------------------------------------------------
     if (groqKey) {
       try {
@@ -34,31 +34,29 @@ export default async function handler(req, res) {
         const modelsData = await modelsRes.json();
 
         if (modelsRes.ok && Array.isArray(modelsData.data)) {
-          // Strictly exclude guardrails, vision, audio, TTS, and third-party experimental models
-          const textModels = modelsData.data
+          const validGroqModels = modelsData.data
             .map(m => m.id)
             .filter(id => {
               const l = id.toLowerCase();
-              return !l.includes("guard") && 
-                     !l.includes("whisper") && 
-                     !l.includes("vision") && 
-                     !l.includes("embed") && 
-                     !l.includes("tts") && 
-                     !l.includes("audio") && 
-                     !l.includes("orpheus") && 
-                     !l.includes("canopylabs");
+              return (l.includes("llama") || l.includes("mixtral") || l.includes("gemma")) &&
+                     !l.includes("guard") && !l.includes("whisper") && !l.includes("vision") && 
+                     !l.includes("embed") && !l.includes("tts") && !l.includes("audio") && 
+                     !l.includes("orpheus") && !l.includes("canopylabs");
             });
 
-          const priorityList = ["llama-3.3-70b-versatile", "llama-3.1-8b-instant", "gemma2-9b-it"];
-          const selectedGroqModel = priorityList.find(p => textModels.includes(p)) || textModels[0];
+          const priorityGroq = ["llama-3.3-70b-versatile", "llama-3.1-8b-instant", "gemma2-9b-it"];
+          const orderedGroq = [
+            ...priorityGroq.filter(p => validGroqModels.includes(p)),
+            ...validGroqModels.filter(m => !priorityGroq.includes(m))
+          ];
 
-          if (selectedGroqModel) {
-            const cleanHistory = Array.isArray(history)
-              ? history
-                  .filter(h => h && (h.role === 'user' || h.role === 'assistant') && typeof h.content === 'string')
-                  .map(h => ({ role: h.role, content: h.content }))
-              : [];
+          const cleanHistory = Array.isArray(history)
+            ? history
+                .filter(h => h && (h.role === 'user' || h.role === 'assistant') && typeof h.content === 'string')
+                .map(h => ({ role: h.role, content: h.content }))
+            : [];
 
+          for (const model of orderedGroq) {
             const chatRes = await fetch("https://api.groq.com/openai/v1/chat/completions", {
               method: "POST",
               headers: {
@@ -66,7 +64,7 @@ export default async function handler(req, res) {
                 "Content-Type": "application/json"
               },
               body: JSON.stringify({
-                model: selectedGroqModel,
+                model: model,
                 messages: [
                   { role: "system", content: systemPrompt },
                   ...cleanHistory,
@@ -83,90 +81,92 @@ export default async function handler(req, res) {
           }
         }
       } catch (e) {
-        // Fallthrough to Gemini if Groq fails
+        // Fallthrough to Gemini if Groq API completely fails
       }
     }
 
     // -------------------------------------------------------------
-    // PROVIDER 2: GOOGLE GEMINI (Fallback Text Engine)
+    // PROVIDER 2: GEMINI ENGINE (TRY ALL VALID CHAT MODELS IN A RETRY LOOP)
     // -------------------------------------------------------------
     if (geminiKey) {
-      const modelsRes = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${geminiKey}`);
-      const modelsData = await modelsRes.json();
+      try {
+        const modelsRes = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${geminiKey}`);
+        const modelsData = await modelsRes.json();
 
-      if (!modelsRes.ok || !modelsData.models) {
-        return res.status(200).json({ 
-          reply: `Gemini Key Error: ${modelsData.error?.message || "Invalid GEMINI_API_KEY."}` 
-        });
+        if (modelsRes.ok && Array.isArray(modelsData.models)) {
+          const validGemini = modelsData.models
+            .filter(m => {
+              const l = m.name.toLowerCase();
+              const supportsContent = Array.isArray(m.supportedGenerationMethods) && 
+                                      m.supportedGenerationMethods.includes("generateContent");
+              return supportsContent && 
+                     (l.includes("gemini") || l.includes("gemma")) &&
+                     !l.includes("tts") && !l.includes("audio") && 
+                     !l.includes("embedding") && !l.includes("imagen") && !l.includes("realtime");
+            })
+            .map(m => m.name);
+
+          // Priority Order: Standard Flash models first (highest availability)
+          const priorityGemini = [
+            "models/gemini-1.5-flash",
+            "models/gemini-2.0-flash",
+            "models/gemini-1.5-pro"
+          ];
+
+          const orderedGemini = [
+            ...priorityGemini.filter(p => validGemini.includes(p)),
+            ...validGemini.filter(m => !priorityGemini.includes(m))
+          ];
+
+          const formattedHistory = [];
+          if (Array.isArray(history)) {
+            history.forEach(h => {
+              if (!h || !h.content) return;
+              const role = h.role === 'assistant' ? 'model' : 'user';
+              if (formattedHistory.length === 0 && role === 'model') return;
+              if (formattedHistory.length > 0 && formattedHistory[formattedHistory.length - 1].role === role) return;
+              formattedHistory.push({ role, parts: [{ text: h.content }] });
+            });
+          }
+
+          if (formattedHistory.length === 0 || formattedHistory[formattedHistory.length - 1].role !== 'user') {
+            formattedHistory.push({ role: "user", parts: [{ text: message || "Hello" }] });
+          }
+
+          let lastGeminiErr = "";
+
+          // AUTOMATIC RETRY LOOP ACROSS ALL AVAILABLE GEMINI MODELS
+          for (const modelName of orderedGemini) {
+            const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/${modelName}:generateContent?key=${geminiKey}`;
+            
+            const geminiRes = await fetch(geminiUrl, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                system_instruction: { parts: [{ text: systemPrompt }] },
+                contents: formattedHistory,
+                generationConfig: { temperature: action === "grade" ? 0.1 : 0.7 }
+              })
+            });
+
+            const geminiData = await geminiRes.json();
+            const replyText = geminiData.candidates?.[0]?.content?.parts?.[0]?.text;
+
+            if (geminiRes.ok && replyText) {
+              return res.status(200).json({ reply: replyText });
+            }
+
+            lastGeminiErr = `[${modelName}: ${geminiData.error?.message || "High demand/Busy"}]`;
+          }
+
+          return res.status(200).json({ reply: `All AI models busy. Please try clicking again. Last details: ${lastGeminiErr}` });
+        }
+      } catch (e) {
+        return res.status(200).json({ reply: "Gemini Server Exception: " + e.message });
       }
-
-      // STRICT FILTER: Must support generateContent AND exclude TTS, audio, vision, embedding
-      const validTextGeminiModels = modelsData.models
-        .filter(m => {
-          const l = m.name.toLowerCase();
-          const supportsContent = Array.isArray(m.supportedGenerationMethods) && 
-                                  m.supportedGenerationMethods.includes("generateContent");
-          return supportsContent && 
-                 !l.includes("tts") && 
-                 !l.includes("audio") && 
-                 !l.includes("embedding") && 
-                 !l.includes("imagen") && 
-                 !l.includes("realtime");
-        })
-        .map(m => m.name); // e.g. "models/gemini-1.5-flash"
-
-      // Priority ordering for standard text models
-      const priorityGemini = [
-        "models/gemini-1.5-flash",
-        "models/gemini-2.0-flash",
-        "models/gemini-1.5-pro"
-      ];
-
-      const selectedGeminiModel = priorityGemini.find(p => validTextGeminiModels.includes(p)) || validTextGeminiModels[0];
-
-      if (!selectedGeminiModel) {
-        return res.status(200).json({ reply: "Error: No valid text-generation Gemini models found for your API key." });
-      }
-
-      // Format role history (user <-> model strict sequence)
-      const formattedHistory = [];
-      if (Array.isArray(history)) {
-        history.forEach(h => {
-          if (!h || !h.content) return;
-          const role = h.role === 'assistant' ? 'model' : 'user';
-          if (formattedHistory.length === 0 && role === 'model') return;
-          if (formattedHistory.length > 0 && formattedHistory[formattedHistory.length - 1].role === role) return;
-          formattedHistory.push({ role, parts: [{ text: h.content }] });
-        });
-      }
-
-      if (formattedHistory.length === 0 || formattedHistory[formattedHistory.length - 1].role !== 'user') {
-        formattedHistory.push({ role: "user", parts: [{ text: message || "Hello" }] });
-      }
-
-      const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/${selectedGeminiModel}:generateContent?key=${geminiKey}`;
-
-      const geminiRes = await fetch(geminiUrl, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          system_instruction: { parts: [{ text: systemPrompt }] },
-          contents: formattedHistory,
-          generationConfig: { temperature: action === "grade" ? 0.1 : 0.7 }
-        })
-      });
-
-      const geminiData = await geminiRes.json();
-      const replyText = geminiData.candidates?.[0]?.content?.parts?.[0]?.text;
-
-      if (geminiRes.ok && replyText) {
-        return res.status(200).json({ reply: replyText });
-      }
-
-      return res.status(200).json({ 
-        reply: `Gemini Error (${selectedGeminiModel}): ${geminiData.error?.message || JSON.stringify(geminiData)}` 
-      });
     }
+
+    return res.status(200).json({ reply: "Error: Unable to connect to Groq or Gemini providers." });
 
   } catch (err) {
     return res.status(200).json({ reply: "Server Exception: " + err.message });

@@ -6,84 +6,89 @@ export default async function handler(req, res) {
 
   if (!groqKey && !geminiKey) {
     return res.status(200).json({ 
-      reply: "Configuration Error: No valid API key found. Please set GROQ_API_KEY or GEMINI_API_KEY in Vercel Environment Variables." 
+      reply: "Configuration Error: Neither GROQ_API_KEY nor GEMINI_API_KEY is configured in Vercel settings." 
     });
   }
 
   try {
     const { message, history, action } = req.body;
 
-    // STEP 1: Strict System Prompts
+    // 1. Build System Instructions
     let systemPrompt = "";
     if (action === "generate_scenario") {
       systemPrompt = "You are a customer service scenario generator for a bank. Generate a random frustrated customer issue and opening line in 2 short sentences. Do NOT output JSON.";
     } else if (action === "grade" || (message && message.includes("PETR scorecard"))) {
       systemPrompt = "You are a BPO Quality Assurance Auditor. Evaluate the associate on Plan, Engage, Transition, Recommend. Return ONLY a single raw JSON object: {\"Plan\": \"8/10\", \"Engage\": \"7/10\", \"Transition\": \"9/10\", \"Recommend\": \"8/10\", \"Feedback\": \"Good greeting and empathy.\"}";
     } else {
-      systemPrompt = "CRITICAL ROLEPLAY RULE: You are strictly the BANK CUSTOMER on the phone. The user is the bank associate. Keep replies short (1-2 sentences). NEVER give associate/support instructions or pretend to be the bank.";
+      systemPrompt = "CRITICAL ROLEPLAY RULE: You are strictly the BANK CUSTOMER on the phone. The user is the bank associate helping you. Keep replies short (1-2 sentences). NEVER give associate/support instructions or pretend to be the bank.";
     }
 
     // -------------------------------------------------------------
-    // OPTION A: GROQ PROVIDER (IF GROQ_API_KEY IS AVAILABLE)
+    // PROVIDER 1: GROQ (Primary Text Engine)
     // -------------------------------------------------------------
     if (groqKey) {
-      const modelsRes = await fetch("https://api.groq.com/openai/v1/models", {
-        headers: { "Authorization": `Bearer ${groqKey}` }
-      });
-      const modelsData = await modelsRes.json();
+      try {
+        const modelsRes = await fetch("https://api.groq.com/openai/v1/models", {
+          headers: { "Authorization": `Bearer ${groqKey}` }
+        });
+        const modelsData = await modelsRes.json();
 
-      if (modelsRes.ok && modelsData.data && modelsData.data.length > 0) {
-        // Exclude security prompt guards, audio models, and third-party models
-        const validChatModels = modelsData.data
-          .map(m => m.id)
-          .filter(id => {
-            const lower = id.toLowerCase();
-            return !lower.includes("guard") && 
-                   !lower.includes("whisper") && 
-                   !lower.includes("vision") && 
-                   !lower.includes("embed") && 
-                   !lower.includes("orpheus") && 
-                   !lower.includes("canopylabs") &&
-                   !lower.includes("safetensors");
-          });
+        if (modelsRes.ok && Array.isArray(modelsData.data)) {
+          // Strictly exclude guardrails, vision, audio, TTS, and third-party experimental models
+          const textModels = modelsData.data
+            .map(m => m.id)
+            .filter(id => {
+              const l = id.toLowerCase();
+              return !l.includes("guard") && 
+                     !l.includes("whisper") && 
+                     !l.includes("vision") && 
+                     !l.includes("embed") && 
+                     !l.includes("tts") && 
+                     !l.includes("audio") && 
+                     !l.includes("orpheus") && 
+                     !l.includes("canopylabs");
+            });
 
-        const preferred = ["llama-3.3-70b-versatile", "llama-3.1-8b-instant", "gemma2-9b-it"];
-        const selectedModel = preferred.find(p => validChatModels.includes(p)) || validChatModels[0];
+          const priorityList = ["llama-3.3-70b-versatile", "llama-3.1-8b-instant", "gemma2-9b-it"];
+          const selectedGroqModel = priorityList.find(p => textModels.includes(p)) || textModels[0];
 
-        if (selectedModel) {
-          const cleanHistory = Array.isArray(history)
-            ? history
-                .filter(item => item && (item.role === 'user' || item.role === 'assistant') && typeof item.content === 'string')
-                .map(item => ({ role: item.role, content: item.content }))
-            : [];
+          if (selectedGroqModel) {
+            const cleanHistory = Array.isArray(history)
+              ? history
+                  .filter(h => h && (h.role === 'user' || h.role === 'assistant') && typeof h.content === 'string')
+                  .map(h => ({ role: h.role, content: h.content }))
+              : [];
 
-          const chatRes = await fetch("https://api.groq.com/openai/v1/chat/completions", {
-            method: "POST",
-            headers: {
-              "Authorization": `Bearer ${groqKey}`,
-              "Content-Type": "application/json"
-            },
-            body: JSON.stringify({
-              model: selectedModel,
-              messages: [
-                { role: "system", content: systemPrompt },
-                ...cleanHistory,
-                { role: "user", content: message || "Hello" }
-              ],
-              temperature: action === "grade" ? 0.1 : 0.7
-            })
-          });
+            const chatRes = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+              method: "POST",
+              headers: {
+                "Authorization": `Bearer ${groqKey}`,
+                "Content-Type": "application/json"
+              },
+              body: JSON.stringify({
+                model: selectedGroqModel,
+                messages: [
+                  { role: "system", content: systemPrompt },
+                  ...cleanHistory,
+                  { role: "user", content: message || "Hello" }
+                ],
+                temperature: action === "grade" ? 0.1 : 0.7
+              })
+            });
 
-          const chatData = await chatRes.json();
-          if (chatRes.ok && chatData.choices?.[0]?.message?.content) {
-            return res.status(200).json({ reply: chatRes.choices[0].message.content });
+            const chatData = await chatRes.json();
+            if (chatRes.ok && chatData.choices?.[0]?.message?.content) {
+              return res.status(200).json({ reply: chatData.choices[0].message.content });
+            }
           }
         }
+      } catch (e) {
+        // Fallthrough to Gemini if Groq fails
       }
     }
 
     // -------------------------------------------------------------
-    // OPTION B: GEMINI PROVIDER (DYNAMIC MODEL DISCOVERY)
+    // PROVIDER 2: GOOGLE GEMINI (Fallback Text Engine)
     // -------------------------------------------------------------
     if (geminiKey) {
       const modelsRes = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${geminiKey}`);
@@ -95,19 +100,35 @@ export default async function handler(req, res) {
         });
       }
 
-      // Find models that support generateContent
-      const validGeminiModels = modelsData.models
-        .filter(m => m.supportedGenerationMethods && m.supportedGenerationMethods.includes("generateContent"))
-        .map(m => m.name); // Returns format: "models/gemini-..."
+      // STRICT FILTER: Must support generateContent AND exclude TTS, audio, vision, embedding
+      const validTextGeminiModels = modelsData.models
+        .filter(m => {
+          const l = m.name.toLowerCase();
+          const supportsContent = Array.isArray(m.supportedGenerationMethods) && 
+                                  m.supportedGenerationMethods.includes("generateContent");
+          return supportsContent && 
+                 !l.includes("tts") && 
+                 !l.includes("audio") && 
+                 !l.includes("embedding") && 
+                 !l.includes("imagen") && 
+                 !l.includes("realtime");
+        })
+        .map(m => m.name); // e.g. "models/gemini-1.5-flash"
 
-      const selectedGeminiModel = validGeminiModels.find(m => m.includes("flash")) || 
-                                  validGeminiModels.find(m => m.includes("pro")) || 
-                                  validGeminiModels[0];
+      // Priority ordering for standard text models
+      const priorityGemini = [
+        "models/gemini-1.5-flash",
+        "models/gemini-2.0-flash",
+        "models/gemini-1.5-pro"
+      ];
+
+      const selectedGeminiModel = priorityGemini.find(p => validTextGeminiModels.includes(p)) || validTextGeminiModels[0];
 
       if (!selectedGeminiModel) {
-        return res.status(200).json({ reply: "Error: No valid content generation models found for this Gemini key." });
+        return res.status(200).json({ reply: "Error: No valid text-generation Gemini models found for your API key." });
       }
 
+      // Format role history (user <-> model strict sequence)
       const formattedHistory = [];
       if (Array.isArray(history)) {
         history.forEach(h => {
@@ -124,7 +145,7 @@ export default async function handler(req, res) {
       }
 
       const geminiUrl = `https://generativelanguage.googleapis.com/v1beta/${selectedGeminiModel}:generateContent?key=${geminiKey}`;
-      
+
       const geminiRes = await fetch(geminiUrl, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -142,7 +163,9 @@ export default async function handler(req, res) {
         return res.status(200).json({ reply: replyText });
       }
 
-      return res.status(200).json({ reply: `Gemini Error (${selectedGeminiModel}): ${geminiData.error?.message || JSON.stringify(geminiData)}` });
+      return res.status(200).json({ 
+        reply: `Gemini Error (${selectedGeminiModel}): ${geminiData.error?.message || JSON.stringify(geminiData)}` 
+      });
     }
 
   } catch (err) {
